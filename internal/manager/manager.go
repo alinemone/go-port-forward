@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alinemone/go-port-forward/internal/cert"
@@ -44,7 +45,11 @@ type runningService struct {
 	startTime     time.Time
 	restartCount  int
 	alias         string
-	bindIP        string // dedicated loopback IP ("" = bound on localhost)
+	bindIP        string                 // dedicated loopback IP ("" = bound on localhost)
+	clusterWarned bool                   // the clustered-target warning was already shown
+	lastPeerCount int                    // clustered pods seen on the last resolve
+	peers         map[string]*peerTunnel // member-pod tunnels, keyed by pod
+	peerPorts     []int                  // container ports the member tunnels forward
 	healthySince  time.Time
 	lastRunStable bool
 	logs          []model.LogEntry
@@ -89,6 +94,7 @@ func (s *runningService) snapshot() model.Service {
 		RestartCount: s.restartCount,
 		Alias:        s.alias,
 		BindIP:       s.bindIP,
+		Peers:        s.peerAliasesLocked(),
 		Logs:         logsCopy,
 
 		Target:         s.spec.Target(),
@@ -136,6 +142,17 @@ func (s *runningService) appendLog(message string, isError bool) {
 	}
 }
 
+// appendWarn adds a log line rendered in the warning color.
+func (s *runningService) appendWarn(message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.logs = append(s.logs, model.LogEntry{Time: time.Now(), Message: message, IsWarn: true})
+	if len(s.logs) > 120 {
+		s.logs = s.logs[len(s.logs)-120:]
+	}
+}
+
 func (s *runningService) clearLogs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -158,6 +175,23 @@ func (s *runningService) stop() {
 		case <-time.After(shutdownGraceTimeout):
 		}
 	}
+
+	// Member tunnels share the run-loop context, so they are already
+	// cancelled; wait (bounded) for their listeners to close too.
+	s.mu.Lock()
+	peers := s.peers
+	s.peers = nil
+	s.peerPorts = nil
+	s.mu.Unlock()
+	deadline := time.After(shutdownGraceTimeout)
+	for _, p := range peers {
+		p.cancel()
+		select {
+		case <-p.done:
+		case <-deadline:
+			return
+		}
+	}
 }
 
 type ServiceManager struct {
@@ -169,6 +203,9 @@ type ServiceManager struct {
 	// forward. With host aliases on, every one of them gets a dedicated
 	// loopback IP instead of localhost.
 	sharedPorts map[int]bool
+	// aliasesDown is set when aliases are on in config but the hosts file
+	// couldn't be updated this session (see SetAliasesActive).
+	aliasesDown atomic.Bool
 	// portFree probes whether a port is still free on 127.0.0.1 (nil →
 	// loopback.PortFree). A field so tests can fake a busy port.
 	portFree func(port int) bool
@@ -323,6 +360,13 @@ func (m *ServiceManager) dedicatedIPLocked(name string, spec kube.Spec, aliasOn 
 		if other == name {
 			continue
 		}
+		s.mu.RLock()
+		for _, p := range s.peers {
+			if p.alive() {
+				taken[p.ip] = true
+			}
+		}
+		s.mu.RUnlock()
 		if s.bindIP != "" {
 			taken[s.bindIP] = true
 			continue
@@ -401,6 +445,9 @@ func (m *ServiceManager) runServiceOnce(ctx context.Context, svc *runningService
 		Ready:  svc.markHealthy,
 		Target: svc.setTarget,
 		Stats:  svc.stats,
+		Clustered: func(peers []kube.Peer, ports []int) {
+			m.onClustered(ctx, svc, peers, ports)
+		},
 	})
 
 	svc.mu.Lock()

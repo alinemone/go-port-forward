@@ -46,9 +46,14 @@ type Options struct {
 // Hooks receives a forward's progress.
 type Hooks struct {
 	Log    func(message string, isError bool)
-	Ready  func()                      // called once the local listeners are up
+	Ready  func()                                   // called once the local listeners are up
 	Target func(pod, namespace, kubeContext string) // called once the target is resolved to a pod
-	Stats  *Stats                      // connection/traffic counters; may be nil
+	Stats  *Stats                                   // connection/traffic counters; may be nil
+	// Clustered, if set, is called when the target is backed by more than one
+	// pod with its own DNS name (a MongoDB replica set, Kafka brokers…), with
+	// those pods and the container ports being forwarded. Clients of such
+	// systems dial each pod directly, by name, on the container port.
+	Clustered func(peers []Peer, containerPorts []int)
 }
 
 // Forward resolves spec to a pod and forwards its ports until ctx is cancelled
@@ -73,7 +78,7 @@ func Forward(ctx context.Context, spec Spec, opts Options, hooks Hooks) error {
 	}
 
 	apiCtx, cancel := context.WithTimeout(ctx, apiTimeout)
-	pod, ports, err := resolveTarget(apiCtx, api.get, ns, spec)
+	pod, ports, peers, err := resolveTargetPeers(apiCtx, api.get, ns, spec, hooks.Clustered != nil)
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -84,6 +89,13 @@ func Forward(ctx context.Context, spec Spec, opts Options, hooks Hooks) error {
 	hooks.Log(fmt.Sprintf("%s → pod %s (namespace %s)", spec.Target(), pod.Name, ns), false)
 	if hooks.Target != nil {
 		hooks.Target(pod.Name, ns, kubeContext)
+	}
+	if len(peers) > 1 && hooks.Clustered != nil {
+		remote := make([]int, 0, len(ports))
+		for _, p := range ports {
+			remote = append(remote, p.Remote)
+		}
+		hooks.Clustered(peers, remote)
 	}
 
 	logger := logr.New(&logSink{log: hooks.Log})

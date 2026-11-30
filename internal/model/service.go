@@ -12,6 +12,7 @@ type LogEntry struct {
 	Time    time.Time
 	Message string
 	IsError bool
+	IsWarn  bool // shown in the warning color
 }
 
 type Service struct {
@@ -26,8 +27,9 @@ type Service struct {
 	LastError    string
 	StartTime    time.Time
 	RestartCount int
-	Alias        string // in-cluster hostname aliased to localhost (empty if none active)
-	BindIP       string // dedicated loopback IP when the local port is shared ("" = localhost)
+	Alias        string      // in-cluster hostname aliased to localhost (empty if none active)
+	BindIP       string      // dedicated loopback IP when the local port is shared ("" = localhost)
+	Peers        []PeerAlias // member pods forwarded individually (clustered targets)
 	Logs         []LogEntry
 
 	// Live tunnel details.
@@ -45,6 +47,16 @@ type Service struct {
 	BytesOut     int64 // local client → pod
 	LastActivity time.Time
 	Latency      time.Duration // round trip of the last stream open
+}
+
+// PeerAlias is one member pod of a clustered target (MongoDB replica set,
+// Kafka brokers…) forwarded on its own loopback IP, with the names it is
+// advertised under.
+type PeerAlias struct {
+	Pod   string
+	IP    string
+	Hosts []string
+	Ready bool
 }
 
 type PortConflict struct {

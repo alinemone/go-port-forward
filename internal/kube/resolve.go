@@ -26,45 +26,111 @@ var workloadPaths = map[string]string{
 // a Service port maps through its targetPort, a named port is looked up on the
 // pod's containers. It returns the resolved local → container port pairs.
 func resolveTarget(ctx context.Context, get getter, ns string, spec Spec) (*corev1.Pod, []forwardedPort, error) {
+	pod, ports, _, err := resolveTargetPeers(ctx, get, ns, spec, false)
+	return pod, ports, err
+}
+
+// Peer is one member of a clustered target: a running pod with its own stable
+// DNS name (StatefulSet-style pods set a subdomain), which clients of systems
+// like MongoDB replica sets and Kafka discover and dial directly.
+type Peer struct {
+	Pod string
+	// Hosts are the names the pod is advertised under: the full
+	// HOST.SUB.NS.svc.cluster.local (MongoDB) and the short HOST.SUB.NS.svc
+	// (Strimzi Kafka's advertised.listeners).
+	Hosts []string
+}
+
+func peerOf(pod *corev1.Pod, ns string) (Peer, bool) {
+	if pod.Spec.Subdomain == "" {
+		return Peer{}, false
+	}
+	host := pod.Spec.Hostname
+	if host == "" {
+		host = pod.Name
+	}
+	short := host + "." + pod.Spec.Subdomain + "." + ns + ".svc"
+	return Peer{Pod: pod.Name, Hosts: []string{short + ".cluster.local", short}}, true
+}
+
+func usablePod(pod *corev1.Pod) bool {
+	return pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning
+}
+
+// resolveTargetPeers is resolveTarget that also returns the clustered peers
+// behind the target: every running pod with its own DNS name. For a
+// Service/workload those are the selected pods; for a bare pod target (only
+// when wantPeers, since it costs a pod list) its siblings sharing the same
+// subdomain. Nil for pods without a subdomain.
+func resolveTargetPeers(ctx context.Context, get getter, ns string, spec Spec, wantPeers bool) (*corev1.Pod, []forwardedPort, []Peer, error) {
 	switch spec.Kind {
 	case "pod":
 		var pod corev1.Pod
 		if err := get(ctx, "api/v1/namespaces/"+ns+"/pods/"+spec.Name, nil, &pod); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if pod.Status.Phase != corev1.PodRunning {
-			return nil, nil, fmt.Errorf("pod %s is not running (phase %s)", pod.Name, pod.Status.Phase)
+			return nil, nil, nil, fmt.Errorf("pod %s is not running (phase %s)", pod.Name, pod.Status.Phase)
 		}
 		ports, err := containerPorts(&pod, spec.Ports)
-		return &pod, ports, err
+		if err != nil || !wantPeers || pod.Spec.Subdomain == "" {
+			return &pod, ports, nil, err
+		}
+		peers, err := subdomainPeers(ctx, get, ns, pod.Spec.Subdomain)
+		return &pod, ports, peers, err
 
 	case "service":
 		var svc corev1.Service
 		if err := get(ctx, "api/v1/namespaces/"+ns+"/services/"+spec.Name, nil, &svc); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if len(svc.Spec.Selector) == 0 {
-			return nil, nil, fmt.Errorf("service %s has no pod selector, so there is no pod to forward to", svc.Name)
+			return nil, nil, nil, fmt.Errorf("service %s has no pod selector, so there is no pod to forward to", svc.Name)
 		}
-		pod, err := pickPod(ctx, get, ns, labels.SelectorFromSet(svc.Spec.Selector), spec.Target())
+		pod, peers, err := pickPod(ctx, get, ns, labels.SelectorFromSet(svc.Spec.Selector), spec.Target())
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		ports, err := servicePorts(&svc, pod, spec.Ports)
-		return pod, ports, err
+		return pod, ports, peers, err
 
 	default:
 		selector, err := workloadSelector(ctx, get, ns, spec.Kind, spec.Name)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		pod, err := pickPod(ctx, get, ns, selector, spec.Target())
+		pod, peers, err := pickPod(ctx, get, ns, selector, spec.Target())
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		ports, err := containerPorts(pod, spec.Ports)
-		return pod, ports, err
+		return pod, ports, peers, err
 	}
+}
+
+// subdomainPeers lists the running pods of ns that share subdomain — the
+// members of the StatefulSet a bare pod target belongs to. Pods can't be
+// filtered by spec.subdomain server-side, so this filters a namespace list.
+func subdomainPeers(ctx context.Context, get getter, ns, subdomain string) ([]Peer, error) {
+	var list corev1.PodList
+	if err := get(ctx, "api/v1/namespaces/"+ns+"/pods", nil, &list); err != nil {
+		return nil, err
+	}
+	var peers []Peer
+	for i := range list.Items {
+		pod := &list.Items[i]
+		if usablePod(pod) && pod.Spec.Subdomain == subdomain {
+			if p, ok := peerOf(pod, ns); ok {
+				peers = append(peers, p)
+			}
+		}
+	}
+	sortPeers(peers)
+	return peers, nil
+}
+
+func sortPeers(peers []Peer) {
+	sort.Slice(peers, func(i, j int) bool { return peers[i].Pod < peers[j].Pod })
 }
 
 func workloadSelector(ctx context.Context, get getter, ns, kind, name string) (labels.Selector, error) {
@@ -99,23 +165,28 @@ func workloadSelector(ctx context.Context, get getter, ns, kind, name string) (l
 // pickPod returns the most suitable running pod behind a selector: ready pods
 // first, then the fewest restarts, then the oldest — the same preference order
 // kubectl uses, so pf lands on the pod kubectl would.
-func pickPod(ctx context.Context, get getter, ns string, selector labels.Selector, target string) (*corev1.Pod, error) {
+func pickPod(ctx context.Context, get getter, ns string, selector labels.Selector, target string) (*corev1.Pod, []Peer, error) {
 	var list corev1.PodList
 	query := url.Values{"labelSelector": {selector.String()}}
 	if err := get(ctx, "api/v1/namespaces/"+ns+"/pods", query, &list); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	candidates := make([]*corev1.Pod, 0, len(list.Items))
+	var peers []Peer
 	for i := range list.Items {
 		pod := &list.Items[i]
-		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
+		if usablePod(pod) {
 			candidates = append(candidates, pod)
+			if p, ok := peerOf(pod, ns); ok {
+				peers = append(peers, p)
+			}
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no running pod found for %s", target)
+		return nil, nil, fmt.Errorf("no running pod found for %s", target)
 	}
+	sortPeers(peers)
 
 	sort.SliceStable(candidates, func(i, j int) bool {
 		a, b := candidates[i], candidates[j]
@@ -127,7 +198,7 @@ func pickPod(ctx context.Context, get getter, ns string, selector labels.Selecto
 		}
 		return a.CreationTimestamp.Before(&b.CreationTimestamp)
 	})
-	return candidates[0], nil
+	return candidates[0], peers, nil
 }
 
 func podReady(pod *corev1.Pod) bool {

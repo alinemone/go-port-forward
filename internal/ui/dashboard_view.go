@@ -399,6 +399,8 @@ func renderLogsContent(services []model.Service, maxWidth int, showNames bool) s
 		switch {
 		case e.log.IsError:
 			msgColor = colorError
+		case e.log.IsWarn:
+			msgColor = colorWarn
 		case strings.Contains(e.log.Message, "━━━━"):
 			msgColor = colorWarn
 		}

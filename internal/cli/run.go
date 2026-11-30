@@ -124,6 +124,12 @@ func runStartCommand(args []string) {
 	// blocks the forwards. Started before the TUI takes the screen so an
 	// elevation prompt (when needed) is visible.
 	clearAliases := startAliasReconciler(ctx, st, mgr)
+	if aliasOn && clearAliases == nil {
+		// Aliases are on in config but the hosts file can't be managed this
+		// session (elevation declined): per-pod tunnels of clustered targets
+		// would be unreachable by name, so drop them and warn instead.
+		mgr.SetAliasesActive(false)
+	}
 
 	// Tear down every service before returning — even when the UI exits with an
 	// error or is killed by a signal. Forwards run in-process, so their local
@@ -220,6 +226,18 @@ func startAliasReconciler(ctx context.Context, st *storage.Storage, mgr *manager
 			if s.BindIP != "" {
 				ip = s.BindIP
 				ips = append(ips, s.BindIP)
+			}
+			// Member pods of a clustered target (MongoDB replica set, Kafka
+			// brokers) each have their own IP, mapped to the names the pod is
+			// advertised under so clients can follow the cluster's addresses.
+			for _, p := range s.Peers {
+				ips = append(ips, p.IP)
+				for _, h := range p.Hosts {
+					if !seen[h] {
+						seen[h] = true
+						all = append(all, hostsfile.Entry{IP: p.IP, Host: h})
+					}
+				}
 			}
 			localPort, _ := storage.ParsePortsFromCommand(s.Command)
 			var hosts []string
