@@ -116,6 +116,12 @@ func runElevatedHidden(exe, params string) bool {
 // independent process started through ShellExecuteEx.
 func detachHelper() {}
 
+// spawnDetachedWatcher is unused on Windows: elevateHostsWatch starts
+// `__hosts watch` directly through ShellExecuteEx.
+func spawnDetachedWatcher(string, string) error {
+	return fmt.Errorf("__hosts spawn is not supported on windows")
+}
+
 // parentAlive reports whether the process with the given pid is still running.
 // Used by the elevated `__hosts watch` helper to know when to clean up.
 func parentAlive(pid int) bool {

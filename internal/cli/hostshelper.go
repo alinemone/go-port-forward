@@ -48,6 +48,21 @@ func runHostsHelper(args []string) {
 		detachHelper()
 		watchHostsControl(pid, args[2])
 
+	case "spawn":
+		// Unix only: start `watch` detached and return at once, so the sudo
+		// that launched us exits instead of holding the terminal (see
+		// elevateHostsWatch).
+		if len(args) < 3 {
+			os.Exit(2)
+		}
+		if _, err := strconv.Atoi(args[1]); err != nil {
+			os.Exit(2)
+		}
+		if err := spawnDetachedWatcher(args[1], args[2]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+
 	case "clear":
 		if err := hostsfile.Clear(); err != nil {
 			os.Exit(1)

@@ -19,11 +19,17 @@ import (
 // or the helper didn't come up, so the caller falls back to running without
 // aliases and says so.
 //
-// The helper must NOT be started in a new session: sudo's cached credentials
-// are tied to the controlling terminal (timestamp_type=tty, the default on most
-// distros), so `sudo -n` without our tty can't see the ticket `sudo -v` just
-// created and fails with "a password is required". The helper detaches itself
-// once it runs as root (see detachHelper).
+// `sudo -n` must run on our controlling terminal: sudo's cached credentials are
+// tied to it (timestamp_type=tty, the default on most distros), so without it
+// `sudo -n` can't see the ticket `sudo -v` just created and fails with "a
+// password is required".
+//
+// But sudo must NOT stay alive while the TUI runs: with use_pty (the default on
+// modern sudo) it relays our terminal into a pty for its command, stealing
+// keystrokes from the TUI and echoing them back as garbage (^[[A …). So sudo
+// only runs the short-lived `__hosts spawn`, which starts the real watcher in
+// its own session with no terminal and exits — sudo exits with it, before the
+// TUI takes the screen.
 func elevateHostsWatch(controlFile string) bool {
 	exe, err := os.Executable()
 	if err != nil {
@@ -36,30 +42,40 @@ func elevateHostsWatch(controlFile string) bool {
 		return false
 	}
 
-	watch := exec.Command("sudo", "-n", exe, "__hosts", "watch", strconv.Itoa(os.Getpid()), controlFile)
-	watch.Stderr = os.Stderr // surface sudo's own error, if any, before the TUI starts
-	if err := watch.Start(); err != nil {
+	spawn := exec.Command("sudo", "-n", exe, "__hosts", "spawn", strconv.Itoa(os.Getpid()), controlFile)
+	spawn.Stderr = os.Stderr // surface sudo's own error, if any, before the TUI starts
+	if err := spawn.Start(); err != nil {
 		return false
 	}
-
-	// Start() only proves sudo launched. A refused `sudo -n` exits almost at
-	// once, while the real helper keeps running until we exit — so treat an
-	// early exit as failure.
-	exited := make(chan struct{})
-	go func() {
-		_ = watch.Wait()
-		close(exited)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- spawn.Wait() }()
 	select {
-	case <-exited:
+	case err := <-done:
+		return err == nil
+	case <-time.After(10 * time.Second):
+		_ = spawn.Process.Kill()
 		return false
-	case <-time.After(1500 * time.Millisecond):
-		return true
 	}
 }
 
-// detachHelper runs inside the elevated `__hosts watch` helper. It moves the
-// helper into its own session and ignores terminal signals, so a Ctrl-C or a
+// spawnDetachedWatcher runs inside the elevated `__hosts spawn` helper. It
+// starts `__hosts watch` as root in a new session with no terminal (stdio on
+// /dev/null), so it outlives this process and sudo without touching the tty.
+func spawnDetachedWatcher(parentPID, controlFile string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	watch := exec.Command(exe, "__hosts", "watch", parentPID, controlFile)
+	watch.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := watch.Start(); err != nil {
+		return err
+	}
+	return watch.Process.Release()
+}
+
+// detachHelper runs inside the elevated `__hosts watch` helper. It ignores
+// terminal signals (and makes sure it has its own session), so a Ctrl-C or a
 // closed terminal can't kill it before it removes the aliases; it exits on its
 // own once the parent pf process is gone.
 func detachHelper() {
