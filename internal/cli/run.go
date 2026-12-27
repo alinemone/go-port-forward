@@ -55,6 +55,12 @@ func runStartCommand(args []string) {
 		os.Exit(1)
 	}
 
+	runDashboard(st, serviceNames)
+}
+
+// runDashboard starts serviceNames and opens the live TUI. An empty list opens
+// an empty dashboard (bare `pf`), from which services are added with 'a'.
+func runDashboard(st *storage.Storage, serviceNames []string) {
 	mgr := manager.NewServiceManager(st)
 
 	ctx, cancel := context.WithCancel(context.Background())

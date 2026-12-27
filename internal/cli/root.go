@@ -49,15 +49,22 @@ func newRootCmd() *cobra.Command {
 		Args:          cobra.ArbitraryArgs,
 		SilenceErrors: true, // our handlers print + exit themselves
 		SilenceUsage:  true,
-		// Bare `pf <service|group>` is a shortcut for `pf run <…>`. Cobra calls
-		// this Run only when the first arg isn't a known subcommand.
+		// Bare `pf` opens an empty dashboard (add services with 'a'); bare
+		// `pf <service|group>` is a shortcut for `pf run <…>`. Cobra calls this
+		// Run only when the first arg isn't a known subcommand; `pf help`,
+		// `pf -h` and `pf --help` go to the help func below.
 		Run: func(cmd *cobra.Command, args []string) {
+			st := storage.NewStorage()
 			if len(args) == 0 {
-				showUsage()
+				runDashboard(st, nil)
 				return
 			}
-			if looksLikeRunTarget(storage.NewStorage(), strings.Join(args, " ")) {
+			if looksLikeRunTarget(st, strings.Join(args, " ")) {
 				runStartCommand(args)
+				return
+			}
+			if len(args) == 1 && args[0] == "h" { // documented short form of `pf help`
+				showUsage()
 				return
 			}
 			lipgloss.Println(cliMuted.Render("Unknown command: " + args[0]))

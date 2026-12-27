@@ -42,6 +42,7 @@ func showUsage() {
 
 	uHead("USAGE:")
 	fmt.Println("  pf <command> [arguments]")
+	uRow(26, "pf", "Open the live view empty — press 'a' to add services")
 	uRow(26, "pf <name>", "Shortcut for: pf run <name>  (service or group)")
 
 	uHead("SERVICES:")
