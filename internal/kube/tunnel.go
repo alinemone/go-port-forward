@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -61,7 +62,8 @@ type forwardedPort struct {
 // tunnel serves local listeners over one port-forward connection. It is the
 // connection handling of client-go's tools/portforward.PortForwarder, kept close
 // to the original, with per-connection counters added — PortForwarder exposes
-// no hooks to observe connections or traffic.
+// no hooks to observe connections or traffic — and one connection's reset no
+// longer closing the whole tunnel (see connectionReset).
 type tunnel struct {
 	conn  httpstream.Connection
 	stats *Stats
@@ -225,10 +227,23 @@ func (t *tunnel) handle(conn net.Conn, port forwardedPort) {
 	case result.err != nil:
 		t.log(fmt.Sprintf("Error reading from error stream for port %d -> %d: %v", port.Local, port.Remote, result.err), true)
 		t.conn.Close()
+	case connectionReset(result.message):
+		// Only this connection ended; the others on the tunnel are fine.
+		t.log(fmt.Sprintf("Connection %d -> %d was reset by the remote side", port.Local, port.Remote), false)
 	case len(result.message) > 0:
 		t.log(fmt.Sprintf("An error occurred forwarding %d -> %d: %s", port.Local, port.Remote, result.message), true)
 		t.conn.Close()
 	}
+}
+
+// connectionReset reports whether a kubelet error only says that the program in
+// the pod dropped one established connection, e.g. Postgres closing first while
+// the client's TLS goodbye is still in flight. client-go (and kubectl) close the
+// whole tunnel on any error, cutting every other connection with it; pf doesn't
+// need to, since watchPod notices when the pod itself is gone.
+func connectionReset(message []byte) bool {
+	return bytes.Contains(message, []byte("connection reset by peer")) ||
+		bytes.Contains(message, []byte("broken pipe"))
 }
 
 type countingWriter struct {

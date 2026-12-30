@@ -36,6 +36,7 @@ func (s *fakeStream) Identifier() uint32          { return 0 }
 // Port failPort reports a kubelet error on the error stream instead.
 type fakePod struct {
 	failPort string
+	failMsg  string // overrides the default "connection refused" message
 	closed   chan bool
 	once     sync.Once
 
@@ -75,7 +76,11 @@ func (p *fakePod) CreateStream(headers http.Header) (httpstream.Stream, error) {
 
 	go func() {
 		if port == p.failPort {
-			p.errChan(id) <- "failed to connect to localhost:" + port + " inside namespace: connection refused"
+			msg := p.failMsg
+			if msg == "" {
+				msg = "failed to connect to localhost:" + port + " inside namespace: connection refused"
+			}
+			p.errChan(id) <- msg
 			inW.Close()
 			io.Copy(io.Discard, outR)
 			return
@@ -187,6 +192,50 @@ func TestTunnelKubeletErrorBreaksTunnel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a kubelet error did not break the tunnel")
+	}
+}
+
+// One connection reset inside the pod must not cut the tunnel's other
+// connections, nor stop it from accepting new ones.
+func TestTunnelSurvivesConnectionReset(t *testing.T) {
+	for _, msg := range []string{
+		"error forwarding port 5432 to pod abc, uid : failed to execute portforward in network namespace: read tcp4 127.0.0.1:48534->127.0.0.1:5432: read: connection reset by peer",
+		"error forwarding port 5432 to pod abc, uid : write tcp4 127.0.0.1:48534->127.0.0.1:5432: write: broken pipe",
+	} {
+		good, bad := freeTestPort(t), freeTestPort(t)
+		pod := newFakePod("9999")
+		pod.failMsg = msg
+		stats, cancel, done := startTunnel(t, pod, []forwardedPort{{Local: good, Remote: 5432}, {Local: bad, Remote: 9999}})
+		defer cancel()
+
+		open, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", good))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer open.Close()
+		open.SetDeadline(time.Now().Add(5 * time.Second))
+		echo := func(in, want string) {
+			t.Helper()
+			buf := make([]byte, len(want))
+			open.Write([]byte(in))
+			if _, err := io.ReadFull(open, buf); err != nil || string(buf) != want {
+				t.Fatalf("open connection: got %q, %v; want %q", buf, err, want)
+			}
+		}
+		echo("before", "BEFORE")
+
+		roundTrip(t, bad, "x")
+		waitUntil(t, func() bool { return stats.TotalConns.Load() == 2 && stats.ActiveConns.Load() == 1 })
+
+		select {
+		case err := <-done:
+			t.Fatalf("a connection reset broke the tunnel: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		echo("after", "AFTER")
+		if got := roundTrip(t, good, "new"); got != "NEW" {
+			t.Errorf("new connection reply = %q, want NEW", got)
+		}
 	}
 }
 
